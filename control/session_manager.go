@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cilium/ebpf"
 	commonerrors "github.com/daeuniverse/dae/common/errors"
@@ -58,6 +59,7 @@ type SessionManager struct {
 
 	mu             sync.RWMutex
 	closed         bool
+	nextFlowID     atomic.Uint64
 	flows          map[net.Conn]*FlowRuntime
 	udpFlows       map[*UdpEndpoint]*UDPFlowRuntime
 	udpBySource    sync.Map // map[netip.AddrPort]*udpFlowSourceSnapshot
@@ -80,6 +82,11 @@ type SessionManager struct {
 // immutable route and egress binding.
 type FlowRuntime struct {
 	manager *SessionManager
+	id      uint64
+
+	source      netip.AddrPort
+	destination netip.AddrPort
+	startedAt   time.Time
 
 	ingress net.Conn
 	egress  netproxy.Conn
@@ -113,6 +120,11 @@ type UDPFlowRuntime struct {
 	manager  *SessionManager
 	endpoint *UdpEndpoint
 	binding  UdpFlowBinding
+	id       uint64
+
+	source      netip.AddrPort
+	destination netip.AddrPort
+	startedAt   time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -305,7 +317,7 @@ func (c *ControlPlane) adoptTCPFlow(
 	if egress != nil {
 		runtime = c.egressRuntime
 	}
-	flow, err := manager.adoptTCP(ingress, egress, binding, runtime, keys)
+	flow, err := manager.adoptTCP(ingress, egress, binding, runtime, src, dst, keys)
 	var drainRelease func()
 	if err == nil && ownership != nil {
 		drainRelease = ownership.releaseLocked()
@@ -355,6 +367,8 @@ func (m *SessionManager) adoptTCP(
 	egress netproxy.Conn,
 	binding TcpFlowBinding,
 	runtime *egressRuntime,
+	src netip.AddrPort,
+	dst netip.AddrPort,
 	pinKeys []bpfTuplesKey,
 ) (*FlowRuntime, error) {
 	if m == nil {
@@ -371,6 +385,10 @@ func (m *SessionManager) adoptTCP(
 	ctx, cancel := context.WithCancel(m.ctx)
 	flow := &FlowRuntime{
 		manager:     m,
+		id:          m.nextFlowID.Add(1),
+		source:      src,
+		destination: dst,
+		startedAt:   time.Now().UTC(),
 		ingress:     ingress,
 		egress:      egress,
 		binding:     binding,
@@ -546,6 +564,10 @@ func (m *SessionManager) adoptUDP(endpoint *UdpEndpoint, binding UdpFlowBinding,
 		manager:     m,
 		endpoint:    endpoint,
 		binding:     binding,
+		id:          m.nextFlowID.Add(1),
+		source:      endpoint.poolKey.Src,
+		destination: endpoint.poolKey.Dst,
+		startedAt:   time.Now().UTC(),
 		ctx:         ctx,
 		cancel:      cancel,
 		egressLease: lease,
@@ -797,15 +819,17 @@ func (f *FlowRuntime) migrate(m *SessionManager, newBpf *bpfObjects, newLease *e
 		// Step 2: Bind the new lease before releasing the old one. This
 		// keeps the dialer reference count monotonic across the swap.
 		f.egressLease = newLease
-		if newOutbound != nil {
-			f.binding.Egress.Outbound = newOutbound
-		}
 
 		// Step 3: Move the flow from the old generation to the new one.
 		// This is the commit point: after this the flow belongs to the
 		// new generation for tracking purposes, and the old lease can be
-		// released without risking an underflow in the old runtime.
+		// released without risking an underflow in the old runtime. Keep
+		// the observable binding swap under the manager lock so snapshots
+		// never race a reload migration.
 		m.mu.Lock()
+		if newOutbound != nil {
+			f.binding.Egress.Outbound = newOutbound
+		}
 		m.releaseGenerationLocked(oldEpoch)
 		f.binding.Route.PolicyEpoch = newEpoch
 		m.retainGenerationLocked(newEpoch)

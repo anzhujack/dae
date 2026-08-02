@@ -314,6 +314,16 @@ func (r *Runner) Run() (err error) {
 		_ = c.Close()
 		return fmt.Errorf("record initial runtime generation: %w", supervisorErr)
 	}
+	runtimeServer := startRuntimeAPIFromEnvironment(log, processSessions)
+	if runtimeServer != nil {
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), runtimeAPIShutdownTimeout)
+			defer cancel()
+			if closeErr := runtimeServer.Close(ctx); closeErr != nil {
+				log.WithError(closeErr).Warn("Failed to stop runtime API cleanly")
+			}
+		}()
+	}
 	var pprofServer *http.Server
 	if conf.Global.PprofPort != 0 {
 		pprofAddr := fmt.Sprintf("localhost:%d", conf.Global.PprofPort)

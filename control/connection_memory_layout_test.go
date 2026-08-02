@@ -79,6 +79,8 @@ func TestConnectionMemoryLayout(t *testing.T) {
 			nil,
 			TcpFlowBinding{},
 			runtime,
+			netip.AddrPort{},
+			netip.AddrPort{},
 			nil,
 		)
 		if err != nil {
